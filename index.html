@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>骨骼動畫與逆運動學 Skeletal IK</title>
+<style>
+:root{--bg:#14161c;--card:#1e222d;--ink:#e8eaf2;--mut:#9aa3b8;--acc:#ffb84d;--acc2:#5ec8e6;--line:#333a4d}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,"Noto Sans TC",sans-serif;line-height:1.55}
+main{max-width:1080px;margin:0 auto;padding:16px 14px 40px}
+h1{font-size:1.5rem;margin:.2em 0}
+.sub{color:var(--mut);margin:.2em 0 14px}
+.grid{display:grid;gap:14px}
+@media(min-width:860px){.grid{grid-template-columns:1.55fr 1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}
+canvas{width:100%;height:auto;display:block;border-radius:10px;background:#0c0e13;touch-action:none}
+label{display:block;font-size:.9rem;color:var(--mut);margin:10px 0 2px}
+label b{color:var(--ink);float:right;font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;accent-color:var(--acc)}
+select{width:100%;padding:8px;border-radius:8px;background:#12151d;color:var(--ink);border:1px solid var(--line)}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+button{background:#2a3042;color:var(--ink);border:1px solid var(--line);border-radius:999px;padding:8px 14px;cursor:pointer;font-size:.92rem}
+button:hover,button.on{background:var(--acc);color:#1a1206;border-color:var(--acc)}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px;text-align:center}
+.stats div{background:#12151d;border-radius:10px;padding:8px 4px}
+.stats b{display:block;font-size:1.05rem;color:var(--acc2);font-variant-numeric:tabular-nums}
+.stats span{font-size:.78rem;color:var(--mut)}
+.note{color:var(--mut);font-size:.88rem}
+footer{color:var(--mut);font-size:.82rem;border-top:1px solid var(--line);margin-top:22px;padding-top:12px}
+code{color:var(--acc2)}
+</style>
+</head>
+<body>
+<main>
+<h1>🦴 骨骼動畫與逆運動學</h1>
+<p class="sub">正向運動學（FK）、雙骨解析 IK、FABRIK 與 CCD 迭代求解，加上關鍵影格姿勢插值播放。拖曳畫面上的橘色目標點，骨骼鏈會即時追趕。</p>
+<div class="grid">
+<section class="card">
+<canvas id="stage" width="720" height="560" aria-label="骨骼鏈舞台"></canvas>
+<div class="stats">
+<div><b id="stErr">–</b><span>末端與目標距離 px</span></div>
+<div><b id="stReach">–</b><span>鏈總長 / 可達半徑 px</span></div>
+<div><b id="stIter">–</b><span>求解迭代次數</span></div>
+</div>
+<p class="note">虛線圓為可達範圍；目標超出時末端會伸直朝向目標（夾限），不會拉長骨骼。藍點為關節，橘色十字為 IK 目標。</p>
+</section>
+<section class="card">
+<label>求解模式</label>
+<select id="selMode">
+<option value="fabrik" selected>FABRIK（前後向到達）</option>
+<option value="ccd">CCD（循環座標下降）</option>
+<option value="twobone">雙骨解析 IK（餘弦定律，2 根骨）</option>
+<option value="fk">FK 手動角度</option>
+</select>
+<label>骨骼數量 <b id="vBones"></b></label>
+<input id="rngBones" type="range" min="2" max="8" step="1" value="4">
+<label>關節角度限制（相對角 ±）<b id="vLimit"></b></label>
+<input id="rngLimit" type="range" min="30" max="180" step="5" value="150">
+<label>彎曲方向（雙骨 IK）</label>
+<select id="selBend">
+<option value="1" selected>肘部朝一側（+）</option>
+<option value="-1">肘部朝另一側（−）</option>
+</select>
+<div id="fkSliders"></div>
+<div class="row">
+<button id="btnWave">🌊 揮手關鍵影格</button>
+<button id="btnCapture">📸 擷取目前姿勢</button>
+<button id="btnPlay">▶ 播放關鍵影格</button>
+<button id="btnClearKeys">清除影格</button>
+</div>
+<p class="note" id="keyInfo">關鍵影格：0</p>
+<p class="note">原理：FK 由根部逐段累加相對角度得關節位置；雙骨 IK 用餘弦定律直接解出肘角；FABRIK 交替「由末端往回、由根部往前」重定位關節並保持骨長；CCD 由末端關節起逐一旋轉朝向目標。角度限制以相對角夾限實作，限制越嚴，末端可能到不了目標。</p>
+<p class="note">⚠️ 近似說明：本頁為 2D 平面骨骼鏈教學模型，未含 3D 旋轉（四元數）、蒙皮（skinning）權重、肌肉/碰撞與動力學；FABRIK/CCD 為迭代近似，容差內停止，極端姿勢可能收斂較慢。</p>
+</section>
+</div>
+<footer>免責聲明：本網站為非營利教育／資訊用途的互動示範，演算法為簡化教學實作，不保證與商業動畫軟體的求解結果一致，請勿作為工程決策的唯一依據。</footer>
+</main>
+<script>
+"use strict";
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+const TAU=Math.PI*2;
+/* 角度正規化到 (-π, π] */
+function wrapAngle(a){a=(a+Math.PI)%TAU;if(a<0)a+=TAU;return a-Math.PI;}
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+
+/* ---------- FK：相對角度逐段累加 ---------- */
+function fk(root,lengths,angles){
+  const joints=[{x:root.x,y:root.y}];
+  let abs=0,x=root.x,y=root.y;
+  for(let i=0;i<lengths.length;i++){
+    abs+=angles[i];
+    x+=lengths[i]*Math.cos(abs);y+=lengths[i]*Math.sin(abs);
+    joints.push({x,y});
+  }
+  return joints;
+}
+function absoluteAngles(angles){const out=[];let s=0;for(const a of angles){s+=a;out.push(s);}return out;}
+/* 由關節位置反推相對角度 */
+function anglesFromJoints(joints){
+  const rel=[];let prev=0;
+  for(let i=0;i<joints.length-1;i++){
+    const abs=Math.atan2(joints[i+1].y-joints[i].y,joints[i+1].x-joints[i].x);
+    rel.push(i===0?abs:wrapAngle(abs-prev));prev=abs;
+  }
+  return rel;
+}
+/* 關節限制：根關節不限（或另給），其餘相對角夾在 ±limit */
+function applyJointLimits(angles,limit,rootLimit){
+  return angles.map((a,i)=>{
+    const lim=(i===0&&rootLimit!==undefined)?rootLimit:limit;
+    return clamp(wrapAngle(a),-lim,lim);
+  });
+}
+
+/* ---------- 雙骨解析 IK（餘弦定律） ---------- */
+function twoBoneIK(root,L1,L2,target,bend){
+  bend=bend===undefined?1:(bend<0?-1:1);
+  const dx=target.x-root.x,dy=target.y-root.y;
+  let d=Math.hypot(dx,dy);
+  const maxReach=L1+L2,minReach=Math.abs(L1-L2);
+  const clampedD=clamp(d,minReach+1e-9,maxReach-1e-9);
+  const base=Math.atan2(dy,dx);
+  /* 肘內角（餘弦定律） */
+  const cosElbow=clamp((L1*L1+L2*L2-clampedD*clampedD)/(2*L1*L2),-1,1);
+  const elbowInterior=Math.acos(cosElbow);
+  const rel2=bend*(Math.PI-elbowInterior);
+  const cosShoulder=clamp((L1*L1+clampedD*clampedD-L2*L2)/(2*L1*clampedD||1),-1,1);
+  const a1=base-bend*Math.acos(cosShoulder);
+  const angles=[a1,rel2];
+  const joints=fk(root,[L1,L2],angles);
+  return{angles,joints,end:joints[2],reached:d<=maxReach&&d>=minReach,
+         clampedTarget:{x:root.x+Math.cos(base)*clampedD,y:root.y+Math.sin(base)*clampedD}};
+}
+
+/* ---------- FABRIK ---------- */
+function fabrik(root,lengths,target,opts){
+  opts=opts||{};
+  const maxIter=opts.maxIter||50,tol=opts.tol===undefined?0.01:opts.tol;
+  const total=lengths.reduce((s,v)=>s+v,0);
+  const n=lengths.length;
+  let joints=opts.initial?opts.initial.map(p=>({x:p.x,y:p.y}))
+    :fk(root,lengths,lengths.map((_,i)=>i===0?-0.6:0.25));
+  const dRoot=dist(root,target);
+  if(dRoot>total){ /* 不可達：整鏈伸直朝向目標 */
+    const dir={x:(target.x-root.x)/dRoot,y:(target.y-root.y)/dRoot};
+    joints=[{x:root.x,y:root.y}];let acc=0;
+    for(const L of lengths){acc+=L;joints.push({x:root.x+dir.x*acc,y:root.y+dir.y*acc});}
+    return{joints,iterations:0,reached:false,error:dist(joints[n],target)};
+  }
+  let iter=0;
+  while(iter<maxIter&&dist(joints[n],target)>tol){
+    iter++;
+    /* backward：末端放到目標，逐段往回保持骨長 */
+    joints[n]={x:target.x,y:target.y};
+    for(let i=n-1;i>=0;i--){
+      const d=dist(joints[i+1],joints[i])||1e-9;
+      const r=lengths[i]/d;
+      joints[i]={x:joints[i+1].x+(joints[i].x-joints[i+1].x)*r,
+                 y:joints[i+1].y+(joints[i].y-joints[i+1].y)*r};
+    }
+    /* forward：根部固定，逐段往前 */
+    joints[0]={x:root.x,y:root.y};
+    for(let i=0;i<n;i++){
+      const d=dist(joints[i+1],joints[i])||1e-9;
+      const r=lengths[i]/d;
+      joints[i+1]={x:joints[i].x+(joints[i+1].x-joints[i].x)*r,
+                   y:joints[i].y+(joints[i+1].y-joints[i].y)*r};
+    }
+  }
+  const error=dist(joints[n],target);
+  return{joints,iterations:iter,reached:error<=Math.max(tol,0.5),error};
+}
+
+/* ---------- CCD ---------- */
+function ccd(root,lengths,angles,target,opts){
+  opts=opts||{};
+  const maxIter=opts.maxIter||60,tol=opts.tol===undefined?0.01:opts.tol;
+  const limit=opts.limit===undefined?Math.PI:opts.limit;
+  let ang=angles.slice();
+  let joints=fk(root,lengths,ang);
+  let iter=0;
+  while(iter<maxIter&&dist(joints[joints.length-1],target)>tol){
+    iter++;
+    for(let i=lengths.length-1;i>=0;i--){
+      joints=fk(root,lengths,ang);
+      const end=joints[joints.length-1],joint=joints[i];
+      const a1=Math.atan2(end.y-joint.y,end.x-joint.x);
+      const a2=Math.atan2(target.y-joint.y,target.x-joint.x);
+      ang[i]=wrapAngle(ang[i]+wrapAngle(a2-a1));
+      if(i>0)ang[i]=clamp(ang[i],-limit,limit);
+    }
+  }
+  joints=fk(root,lengths,ang);
+  const error=dist(joints[joints.length-1],target);
+  return{angles:ang,joints,iterations:iter,reached:error<=Math.max(tol,0.5),error};
+}
+
+/* ---------- 姿勢插值與關鍵影格 ---------- */
+function lerpAngle(a,b,t){return a+wrapAngle(b-a)*t;} /* 最短弧 */
+function interpolatePose(a,b,t){
+  const n=Math.max(a.length,b.length),out=[];
+  for(let i=0;i<n;i++)out.push(lerpAngle(a[i]||0,b[i]||0,t));
+  return out;
+}
+const smoothstep=t=>{t=clamp(t,0,1);return t*t*(3-2*t);};
+/* keyframes: [{time, angles}]，loop 時首尾相接；回傳插值姿勢 */
+function sampleTimeline(keyframes,time,loop){
+  if(!keyframes.length)return[];
+  if(keyframes.length===1)return keyframes[0].angles.slice();
+  const ks=keyframes.slice().sort((a,b)=>a.time-b.time);
+  const t0=ks[0].time,t1=ks[ks.length-1].time,dur=t1-t0;
+  let t=time;
+  if(loop&&dur>0)t=t0+(((time-t0)%dur)+dur)%dur;
+  else t=clamp(t,t0,t1);
+  for(let i=0;i<ks.length-1;i++){
+    if(t>=ks[i].time&&t<=ks[i+1].time){
+      const span=ks[i+1].time-ks[i].time;
+      const u=span>0?smoothstep((t-ks[i].time)/span):0;
+      return interpolatePose(ks[i].angles,ks[i+1].angles,u);
+    }
+  }
+  return ks[ks.length-1].angles.slice();
+}
+
+/* ---------- UI ---------- */
+const $=id=>document.getElementById(id);
+const ROOT={x:170,y:330};
+const state={mode:"fabrik",bones:4,limitDeg:150,bend:1,
+  lengths:[],angles:[],target:{x:470,y:210},keyframes:[],playing:false,playT:0,lastIter:0};
+function rebuildChain(){
+  const total=380,n=state.mode==="twobone"?2:state.bones;
+  state.lengths=Array.from({length:n},(_,i)=>total/n*(i===0?1.15:0.95));
+  const s=total/state.lengths.reduce((a,b)=>a+b,0);
+  state.lengths=state.lengths.map(L=>L*s);
+  state.angles=state.lengths.map((_,i)=>i===0?-0.7:0.35);
+  buildFkSliders();
+}
+function buildFkSliders(){
+  const box=$("fkSliders");box.innerHTML="";
+  if(state.mode!=="fk")return;
+  state.angles.forEach((a,i)=>{
+    const lab=document.createElement("label");
+    lab.innerHTML=`關節 ${i+1} 相對角 <b id="vFk${i}"></b>`;
+    const inp=document.createElement("input");
+    inp.type="range";inp.min=-170;inp.max=170;inp.step=1;inp.id="rngFk"+i;
+    inp.value=Math.round(a*180/Math.PI);
+    inp.addEventListener("input",()=>{state.angles[i]=+inp.value*Math.PI/180;draw();});
+    box.appendChild(lab);box.appendChild(inp);
+  });
+}
+function solve(){
+  const limit=state.limitDeg*Math.PI/180;
+  if(state.mode==="twobone"){
+    const r=twoBoneIK(ROOT,state.lengths[0],state.lengths[1],state.target,state.bend);
+    state.angles=applyJointLimits(r.angles,limit,Math.PI);
+    state.lastIter=1;
+    return fk(ROOT,state.lengths,state.angles);
+  }
+  if(state.mode==="fabrik"){
+    const init=fk(ROOT,state.lengths,state.angles);
+    const r=fabrik(ROOT,state.lengths,state.target,{initial:init,tol:0.05});
+    let ang=anglesFromJoints(r.joints);
+    ang=applyJointLimits(ang,limit,Math.PI);
+    state.angles=ang;state.lastIter=r.iterations;
+    return fk(ROOT,state.lengths,ang);
+  }
+  if(state.mode==="ccd"){
+    const r=ccd(ROOT,state.lengths,state.angles,state.target,{limit,tol:0.05});
+    state.angles=r.angles;state.lastIter=r.iterations;
+    return r.joints;
+  }
+  state.angles=applyJointLimits(state.angles,limit,Math.PI);
+  state.lastIter=0;
+  return fk(ROOT,state.lengths,state.angles);
+}
+function getCtx(c){try{return c&&c.getContext?c.getContext("2d"):null;}catch(e){return null;}}
+function draw(){
+  const joints=solve();
+  const end=joints[joints.length-1];
+  const total=state.lengths.reduce((a,b)=>a+b,0);
+  $("stErr").textContent=dist(end,state.target).toFixed(1);
+  $("stReach").textContent=total.toFixed(0);
+  $("stIter").textContent=state.lastIter;
+  $("vBones").textContent=state.mode==="twobone"?2:state.bones;
+  $("vLimit").textContent="±"+state.limitDeg+"°";
+  state.angles.forEach((a,i)=>{const el=$("vFk"+i);if(el)el.textContent=Math.round(a*180/Math.PI)+"°";});
+  $("keyInfo").textContent="關鍵影格："+state.keyframes.length+(state.playing?"（播放中）":"");
+  const cv=$("stage"),ctx=getCtx(cv);
+  if(!ctx)return;
+  ctx.clearRect(0,0,cv.width,cv.height);
+  ctx.strokeStyle="rgba(154,163,184,.35)";ctx.setLineDash([6,6]);ctx.lineWidth=1.5;
+  ctx.beginPath();ctx.arc(ROOT.x,ROOT.y,total,0,TAU);ctx.stroke();ctx.setLineDash([]);
+  /* 地面與軀幹示意 */
+  ctx.strokeStyle="#333a4d";ctx.beginPath();ctx.moveTo(0,500);ctx.lineTo(cv.width,500);ctx.stroke();
+  ctx.strokeStyle="#5ec8e6";ctx.lineWidth=10;ctx.lineCap="round";
+  ctx.beginPath();ctx.moveTo(ROOT.x,500);ctx.lineTo(ROOT.x,ROOT.y);ctx.stroke();
+  ctx.fillStyle="#5ec8e6";ctx.beginPath();ctx.arc(ROOT.x,ROOT.y-42,26,0,TAU);ctx.fill();
+  /* 骨骼 */
+  for(let i=0;i<joints.length-1;i++){
+    ctx.strokeStyle=i%2?"#ffd28a":"#ffb84d";ctx.lineWidth=13-i;
+    ctx.beginPath();ctx.moveTo(joints[i].x,joints[i].y);ctx.lineTo(joints[i+1].x,joints[i+1].y);ctx.stroke();
+  }
+  joints.forEach((p,i)=>{
+    ctx.fillStyle=i===joints.length-1?"#ff7a59":"#5ec8e6";
+    ctx.beginPath();ctx.arc(p.x,p.y,i===0?9:7,0,TAU);ctx.fill();
+    ctx.strokeStyle="#0c0e13";ctx.lineWidth=2;ctx.stroke();
+  });
+  /* 目標 */
+  const t=state.target;
+  ctx.strokeStyle="#ffb84d";ctx.lineWidth=3;
+  ctx.beginPath();ctx.arc(t.x,t.y,14,0,TAU);ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(t.x-20,t.y);ctx.lineTo(t.x+20,t.y);
+  ctx.moveTo(t.x,t.y-20);ctx.lineTo(t.x,t.y+20);ctx.stroke();
+}
+function captureKeyframe(){
+  const t=state.keyframes.length?state.keyframes[state.keyframes.length-1].time+1:0;
+  state.keyframes.push({time:t,angles:state.angles.slice()});
+  draw();return state.keyframes.length;
+}
+function waveKeyframes(){
+  const n=state.lengths.length;
+  const pose=(a0,rest)=>Array.from({length:n},(_,i)=>i===0?a0:rest);
+  state.keyframes=[
+    {time:0,angles:pose(-2.2,0.15)},
+    {time:1,angles:pose(-2.2,0.85)},
+    {time:2,angles:pose(-2.2,0.15)},
+    {time:3,angles:pose(-0.5,0.3)},
+    {time:4,angles:pose(-2.2,0.15)}
+  ];
+  draw();
+}
+let rafId=null,lastTs=0;
+function playLoop(ts){
+  if(!state.playing)return;
+  if(lastTs)state.playT+=(ts-lastTs)/1000;
+  lastTs=ts;
+  if(state.keyframes.length>1){
+    state.angles=sampleTimeline(state.keyframes,state.playT,true);
+    /* 播放時以 FK 呈現姿勢，目標跟隨末端 */
+    const joints=fk(ROOT,state.lengths,state.angles);
+    state.target={...joints[joints.length-1]};
+    const prevMode=state.mode;state.mode="fk";draw();state.mode=prevMode;
+  }
+  if(typeof requestAnimationFrame==="function")rafId=requestAnimationFrame(playLoop);
+}
+function setPlaying(on){
+  state.playing=on;lastTs=0;
+  $("btnPlay").textContent=on?"⏸ 暫停播放":"▶ 播放關鍵影格";
+  if(on&&typeof requestAnimationFrame==="function")rafId=requestAnimationFrame(playLoop);
+  else if(rafId&&typeof cancelAnimationFrame==="function")cancelAnimationFrame(rafId);
+  draw();
+}
+$("selMode").addEventListener("change",e=>{state.mode=e.target.value;rebuildChain();draw();});
+$("rngBones").addEventListener("input",e=>{state.bones=+e.target.value;rebuildChain();draw();});
+$("rngLimit").addEventListener("input",e=>{state.limitDeg=+e.target.value;draw();});
+$("selBend").addEventListener("change",e=>{state.bend=+e.target.value;draw();});
+$("btnCapture").addEventListener("click",captureKeyframe);
+$("btnWave").addEventListener("click",()=>{waveKeyframes();setPlaying(true);});
+$("btnPlay").addEventListener("click",()=>setPlaying(!state.playing));
+$("btnClearKeys").addEventListener("click",()=>{state.keyframes=[];setPlaying(false);});
+(function(){
+  const cv=$("stage");let drag=false;
+  const pos=e=>{const r=cv.getBoundingClientRect();
+    return{x:(e.clientX-r.left)*cv.width/(r.width||cv.width),
+           y:(e.clientY-r.top)*cv.height/(r.height||cv.height)};};
+  cv.addEventListener("pointerdown",e=>{drag=true;state.target=pos(e);setPlaying(false);draw();});
+  cv.addEventListener("pointermove",e=>{if(drag){state.target=pos(e);draw();}});
+  const end=()=>drag=false;
+  cv.addEventListener("pointerup",end);cv.addEventListener("pointercancel",end);
+})();
+rebuildChain();draw();
+
+window.__app={fk,absoluteAngles,anglesFromJoints,applyJointLimits,twoBoneIK,fabrik,ccd,
+  lerpAngle,interpolatePose,smoothstep,sampleTimeline,wrapAngle,clamp,dist,
+  captureKeyframe,waveKeyframes,state,ROOT};
+</script>
+</body>
+</html>
